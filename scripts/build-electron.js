@@ -44,6 +44,42 @@ if (fs.existsSync(premiumDir)) {
 
 const start = Date.now();
 
+// The `premium/` git submodule (natively-premium) is private. Source-available
+// clones leave an empty `premium/` folder. Electron code loads Pro modules via
+// try/catch require(), but esbuild with bundle:true still resolves those paths
+// at build time and fails. Mark missing premium imports as external so the
+// require stays in the output and fails at runtime — matching FeatureGate /
+// main.ts intended "source-available mode" behavior.
+function premiumModuleExists(resolveDir, importPath) {
+  const abs = path.resolve(resolveDir, importPath);
+  return [
+    abs,
+    `${abs}.ts`,
+    `${abs}.js`,
+    `${abs}.tsx`,
+    path.join(abs, 'index.ts'),
+    path.join(abs, 'index.js'),
+  ].some((candidate) => fs.existsSync(candidate));
+}
+
+let warnedMissingPremium = false;
+const externalizeMissingPremiumPlugin = {
+  name: 'externalize-missing-premium',
+  setup(buildApi) {
+    buildApi.onResolve({ filter: /(?:^|[./\\])premium[/\\]/ }, (args) => {
+      if (!args.path.includes('premium')) return;
+      if (premiumModuleExists(args.resolveDir, args.path)) return;
+      if (!warnedMissingPremium) {
+        warnedMissingPremium = true;
+        console.warn(
+          '[build-electron] premium/ submodule not present — building in source-available mode (Pro modules left external).'
+        );
+      }
+      return { path: args.path, external: true };
+    });
+  },
+};
+
 const buildOptions = {
   entryPoints,
   bundle: true,           // resolve all static + dynamic imports so postProcessor
@@ -55,6 +91,7 @@ const buildOptions = {
   target: 'node20',
   format: 'cjs',          // Electron loads package.json main as CommonJS in this repo
                           // (package.json has no "type": "module").
+  plugins: [externalizeMissingPremiumPlugin],
   external: [
     'electron',
     'better-sqlite3',

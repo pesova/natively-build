@@ -549,15 +549,32 @@ export class CredentialsManager {
     }
 
     public getGroqSttApiKey(): string | undefined {
-        return this.credentials.groqSttApiKey;
+        return this.usableSecret(this.credentials.groqSttApiKey)
+            || this.usableSecret(this.credentials.groqApiKey)
+            || this.usableSecret(process.env.GROQ_API_KEY);
     }
 
     public getGroqSttModel(): string {
         return this.credentials.groqSttModel || 'whisper-large-v3-turbo';
     }
 
+    /**
+     * Dedicated STT key first, then the chat OpenAI key, then OPENAI_API_KEY
+     * from the environment. Selecting "OpenAI Whisper" used to ignore the
+     * chat/.env key, immediately fall back to Google STT, and crash when no
+     * Google service-account JSON was present.
+     */
     public getOpenAiSttApiKey(): string | undefined {
-        return this.credentials.openAiSttApiKey;
+        return this.usableSecret(this.credentials.openAiSttApiKey)
+            || this.usableSecret(this.credentials.openaiApiKey)
+            || this.usableSecret(process.env.OPENAI_API_KEY);
+    }
+
+    private usableSecret(value?: string): string | undefined {
+        const trimmed = (value || '').trim().replace(/^["']|["']$/g, '');
+        if (!trimmed) return undefined;
+        if (/^your_/i.test(trimmed) || /_here$/i.test(trimmed)) return undefined;
+        return trimmed;
     }
 
     public getOpenAiSttBaseUrl(): string | undefined {

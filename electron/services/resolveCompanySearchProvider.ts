@@ -8,29 +8,41 @@
 
 import { TRIAL_SENTINEL_KEY } from '../config/constants';
 import { CredentialsManager } from './CredentialsManager';
-import type { SearchProvider } from '../../premium/electron/knowledge/CompanyResearchEngine';
+
+/** Minimal shape used by callers; full type lives in the private premium submodule. */
+export type SearchProvider = {
+  search(query: string, opts?: Record<string, unknown>): Promise<unknown>;
+};
 
 export function resolveCompanySearchProvider(): SearchProvider | null {
   const cm = CredentialsManager.getInstance();
 
   const tavilyApiKey = cm.getTavilyApiKey();
   if (tavilyApiKey) {
-    const {
-      TavilySearchProvider,
-    } = require('../../premium/electron/knowledge/TavilySearchProvider');
-    return new TavilySearchProvider(tavilyApiKey);
+    try {
+      const {
+        TavilySearchProvider,
+      } = require('../../premium/electron/knowledge/TavilySearchProvider');
+      return new TavilySearchProvider(tavilyApiKey);
+    } catch {
+      console.log('[CompanySearch] Tavily key set but premium search module unavailable');
+    }
   }
 
   const nativelyKey = cm.getNativelyApiKey();
   if (nativelyKey) {
-    const {
-      NativelySearchProvider,
-    } = require('../../premium/electron/knowledge/NativelySearchProvider');
-    // Pass the real trial token when the key is the __trial__ sentinel so the
-    // server can authenticate via x-trial-token instead of the invalid key.
-    const trialToken = nativelyKey === TRIAL_SENTINEL_KEY ? cm.getTrialToken() : undefined;
-    console.log('[CompanySearch] Using Natively API search (no Tavily key configured)');
-    return new NativelySearchProvider(nativelyKey, trialToken ?? undefined);
+    try {
+      const {
+        NativelySearchProvider,
+      } = require('../../premium/electron/knowledge/NativelySearchProvider');
+      // Pass the real trial token when the key is the __trial__ sentinel so the
+      // server can authenticate via x-trial-token instead of the invalid key.
+      const trialToken = nativelyKey === TRIAL_SENTINEL_KEY ? cm.getTrialToken() : undefined;
+      console.log('[CompanySearch] Using Natively API search (no Tavily key configured)');
+      return new NativelySearchProvider(nativelyKey, trialToken ?? undefined);
+    } catch {
+      console.log('[CompanySearch] Natively key set but premium search module unavailable');
+    }
   }
 
   return null;

@@ -109,6 +109,11 @@ describe('wire format', () => {
     // OpenAI realtime-transcription reference, not assumed — the implementation
     // was already on the new shape and these three assertions were pinning the
     // retired one.
+    test('uses a short server-VAD silence so live questions finalize without stopping the meeting', () => {
+        assert.match(source, /silence_duration_ms:\s*400/,
+            'silence_duration_ms of 1000ms holds turns until meeting stop on noisy loopback');
+    });
+
     test('configures the transcription session via session.update with session.type transcription', () => {
         assert.match(source, /type: 'session\.update'/);
         assert.match(source, /type: 'transcription'/,
@@ -182,6 +187,15 @@ describe('lifecycle — unconditional commit', () => {
             `expected commit in sent events, got ${JSON.stringify(types)}`);
         assert.ok(!types.includes('input_audio_buffer.append'),
             'should NOT append when accumulator empty');
+    });
+
+    test('notifySpeechEnded() commits the WS buffer so turns end without stopping the meeting', () => {
+        const ws = makeStubWs();
+        const stt = makeReadySTT({ stubWs: ws, pcmSamples: 0 });
+        stt.notifySpeechEnded();
+        const types = ws.sent.map(m => m.type);
+        assert.ok(types.includes('input_audio_buffer.commit'),
+            `expected commit on native VAD, got ${JSON.stringify(types)}`);
     });
 
     test('finalize() commits even when pcmAccumulator is empty', () => {

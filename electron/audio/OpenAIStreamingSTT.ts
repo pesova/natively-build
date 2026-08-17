@@ -143,18 +143,31 @@ export class OpenAIStreamingSTT extends EventEmitter {
     private lastFinalEmitAt = 0;
     private static readonly FINAL_DEDUPE_MS = 2500;
 
+    /**
+     * If OpenAI server VAD never emits speech_stopped (common on Windows
+     * WASAPI loopback: constant noise floor, no 1s of true silence), the
+     * coalescer holds the question until the user stops the meeting.
+     * Finalize a pending turn this long after the last delta/completed.
+     */
+    private turnFinalizeTimer: NodeJS.Timeout | null = null;
+    private static readonly TURN_FINALIZE_MS = 550;
+
+    /** mic = near-field; system = far-field (meeting / speaker loopback). */
+    private audioSource: 'mic' | 'system' = 'mic';
+
     // ─── Constructor ──────────────────────────────────────────────────────────
 
-    constructor(apiKey: string, baseUrl?: string) {
+    constructor(apiKey: string, baseUrl?: string, audioSource: 'mic' | 'system' = 'mic') {
         super();
         this.apiKey = apiKey;
+        this.audioSource = audioSource;
         const effectiveBase = (baseUrl || '').trim();
         if (effectiveBase && effectiveBase !== DEFAULT_OPENAI_BASE) {
             this.restEndpoint = deriveRestEndpoint(effectiveBase);
             this.isCustomEndpoint = true;
             console.log(`[OpenAIStreaming] Initialized — custom endpoint (REST only): ${this.restEndpoint}`);
         } else {
-            console.log('[OpenAIStreaming] Initialized — WebSocket priority (gpt-4o-transcribe → gpt-4o-mini-transcribe → whisper-1 REST)');
+            console.log(`[OpenAIStreaming] Initialized — WebSocket priority (${audioSource}, gpt-4o-transcribe → gpt-4o-mini-transcribe → whisper-1 REST)`);
         }
     }
 
@@ -250,28 +263,7 @@ export class OpenAIStreamingSTT extends EventEmitter {
         // _sendWsAudioChunk calls that should be transcribed.
         if (this.mode === 'ws' && this.ws?.readyState === WebSocket.OPEN &&
             this.isSessionReady) {
-            try {
-                if (this.pcmAccumulatorLen > 0) {
-                    const combined = new Int16Array(this.pcmAccumulatorLen);
-                    let offset = 0;
-                    for (const arr of this.pcmAccumulator) {
-                        combined.set(arr, offset);
-                        offset += arr.length;
-                    }
-                    this.ws.send(JSON.stringify({
-                        type:  'input_audio_buffer.append',
-                        audio: Buffer.from(combined.buffer).toString('base64'),
-                    }));
-                }
-            } catch (err) {
-                console.warn('[OpenAIStreaming][WS] Stop append failed (continuing to commit):', err);
-            }
-            try {
-                this.ws.send(JSON.stringify({ type: 'input_audio_buffer.commit' }));
-                console.log('[OpenAIStreaming][WS] Stop — committed input buffer');
-            } catch (err) {
-                console.warn('[OpenAIStreaming][WS] Stop commit failed:', err);
-            }
+            this._commitWsInputBuffer('stop');
         }
 
         this._clearTimers();
@@ -320,16 +312,19 @@ export class OpenAIStreamingSTT extends EventEmitter {
 
     /**
      * Called by Rust native VAD when speech ends.
-     * On WebSocket path: server handles VAD — this is a no-op.
-     * On REST fallback path: triggers immediate flush.
+     * On REST: flush the upload buffer.
+     * On WebSocket: server VAD often never trips on loopback audio, so commit
+     * the buffer and finalize the coalesced turn shortly after.
      */
     public notifySpeechEnded(): void {
         if (!this.isActive) return;
         if (this.mode === 'rest') {
             console.log('[OpenAIStreaming][REST] Speech ended — flushing buffer');
             this._restFlushAndUpload();
+            return;
         }
-        // WebSocket path: server VAD handles this; nothing to do.
+        this._commitWsInputBuffer('native-vad');
+        this._armTurnFinalizeTimer();
     }
 
     public finalize(): void {
@@ -459,14 +454,15 @@ export class OpenAIStreamingSTT extends EventEmitter {
                                 rate: WS_SAMPLE_RATE,
                             },
                             transcription,
-                            noise_reduction: { type: 'near_field' },
+                            noise_reduction: { type: this.audioSource === 'system' ? 'far_field' : 'near_field' },
                             turn_detection: {
                                 type:                'server_vad',
-                                threshold:           0.5,
-                                prefix_padding_ms:   300,
-                                // 1000ms reduces micro-turns that fragment one sentence into
-                                // many word-sized completed events (overlay queue rows).
-                                silence_duration_ms: 1000,
+                                threshold:           0.3,
+                                prefix_padding_ms:   200,
+                                // 400ms: 1000ms meant one sentence never "ended" on
+                                // Windows loopback (noise floor), so questions only
+                                // appeared after the user stopped the meeting.
+                                silence_duration_ms: 400,
                             },
                         },
                     },
@@ -571,6 +567,7 @@ export class OpenAIStreamingSTT extends EventEmitter {
                 const partial = this.turnCoalescer.onDelta(msg.delta ?? '');
                 if (partial) {
                     this._emitTranscript(partial, false);
+                    this._armTurnFinalizeTimer();
                 }
                 break;
             }
@@ -579,6 +576,7 @@ export class OpenAIStreamingSTT extends EventEmitter {
                 const preview = this.turnCoalescer.onCompleted(msg.transcript ?? '');
                 if (preview) {
                     this._emitTranscript(preview, false);
+                    this._armTurnFinalizeTimer();
                 }
                 break;
             }
@@ -635,6 +633,7 @@ export class OpenAIStreamingSTT extends EventEmitter {
             }
             case 'input_audio_buffer.speech_stopped': {
                 console.log('[OpenAIStreaming] Server VAD: speech stopped');
+                this._clearTurnFinalizeTimer();
                 const finalText = this.turnCoalescer.onSpeechStopped();
                 if (finalText) {
                     console.log(`[OpenAIStreaming] Final transcript received`, { length: finalText.length });
@@ -855,6 +854,51 @@ export class OpenAIStreamingSTT extends EventEmitter {
             this.reconnectTimer = null;
         }
         this._clearConnectAndSessionTimers();
+        this._clearTurnFinalizeTimer();
+    }
+
+    private _armTurnFinalizeTimer(): void {
+        this._clearTurnFinalizeTimer();
+        this.turnFinalizeTimer = setTimeout(() => {
+            this.turnFinalizeTimer = null;
+            this._flushTurnCoalescer();
+        }, OpenAIStreamingSTT.TURN_FINALIZE_MS);
+    }
+
+    private _clearTurnFinalizeTimer(): void {
+        if (this.turnFinalizeTimer) {
+            clearTimeout(this.turnFinalizeTimer);
+            this.turnFinalizeTimer = null;
+        }
+    }
+
+    /** Append leftover PCM then commit so the server transcribes the current turn. */
+    private _commitWsInputBuffer(reason: string): void {
+        if (!this.ws || this.ws.readyState !== WebSocket.OPEN || !this.isSessionReady) return;
+        try {
+            if (this.pcmAccumulatorLen > 0) {
+                const combined = new Int16Array(this.pcmAccumulatorLen);
+                let offset = 0;
+                for (const arr of this.pcmAccumulator) {
+                    combined.set(arr, offset);
+                    offset += arr.length;
+                }
+                this.pcmAccumulator = [];
+                this.pcmAccumulatorLen = 0;
+                this.ws.send(JSON.stringify({
+                    type:  'input_audio_buffer.append',
+                    audio: Buffer.from(combined.buffer).toString('base64'),
+                }));
+            }
+        } catch (err) {
+            console.warn(`[OpenAIStreaming][WS] ${reason} append failed (continuing to commit):`, err);
+        }
+        try {
+            this.ws.send(JSON.stringify({ type: 'input_audio_buffer.commit' }));
+            console.log(`[OpenAIStreaming][WS] ${reason} — committed input buffer`);
+        } catch (err) {
+            console.warn(`[OpenAIStreaming][WS] ${reason} commit failed:`, err);
+        }
     }
 
     // ─── Ring Buffer (pre-buffer during connecting / transitions) ────────────

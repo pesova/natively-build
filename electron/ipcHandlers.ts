@@ -7699,6 +7699,7 @@ export function initializeIpcHandlers(appState: AppState): void {
     try {
       const { CredentialsManager } = require('./services/CredentialsManager');
       const persisted = CredentialsManager.getInstance().setGroqSttApiKey(apiKey);
+      await appState.reconfigureSttProvider();
       BrowserWindow.getAllWindows().forEach((win) => {
         if (!win.isDestroyed()) win.webContents.send('credentials-changed');
       });
@@ -7713,6 +7714,7 @@ export function initializeIpcHandlers(appState: AppState): void {
     try {
       const { CredentialsManager } = require('./services/CredentialsManager');
       const persisted = CredentialsManager.getInstance().setOpenAiSttApiKey(apiKey);
+      await appState.reconfigureSttProvider();
       BrowserWindow.getAllWindows().forEach((win) => {
         if (!win.isDestroyed()) win.webContents.send('credentials-changed');
       });
